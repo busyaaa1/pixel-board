@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1.0" />
-<title>Pixel Space Rainbow Board — realtime</title>
+<title>Pixel Space Rainbow Board — realtime (smooth draw)</title>
 
 <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
@@ -28,7 +28,7 @@ canvas{ display:block; cursor:crosshair; }
 
 #ui-top{
   position:absolute; left:20px; top:20px; z-index:50;
-  background: rgba(255,255,255,0.9);
+  background: rgba(255,255,255,0.92);
   padding:12px; border:4px solid var(--border); box-shadow:4px 4px 0 var(--border);
   display:flex; flex-direction:column; gap:10px;
 }
@@ -89,7 +89,6 @@ button.active{ outline:3px solid #ffe86f; }
    ====================== */
 const SUPABASE_URL = "https://dmjudgmupwxdcxjkqgin.supabase.co";
 const SUPABASE_KEY = "sb_publishable_O2Xuv5SMUYv0qJip1fjjAQ_1eYb6xjH";
-
 const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
 /* ======================
@@ -106,17 +105,17 @@ const homeBtn = document.getElementById('homeBtn');
 const coordsDisplay = document.getElementById('ui-bottom-right');
 
 const PIXEL_SIZE = 20;
-const WORLD_SIZE = 20000;
+const WORLD_SIZE = 50000;
 
 /* ======================
    State
    ====================== */
-let pixels = []; // objects: {id, x, y, color}
+let pixels = []; // objects: {id?, x, y, color, local?}
 let camX = 0, camY = 0, scale = 0.4;
 let tool = 'draw';
 let isDrawing = false, isPanning = false;
 let lastMouseX = 0, lastMouseY = 0;
-let lastPlaced = { x: null, y: null, t: 0 }; // simple dedupe when dragging
+let lastPlaced = { x: null, y: null, t: 0 }; // dedupe and smoothing start
 let rainbowOffset = 0;
 
 /* stars for background */
@@ -124,6 +123,9 @@ const stars = [];
 for (let i = 0; i < 400; i++) {
   stars.push({ x: Math.random() * 5000, y: Math.random() * 5000, size: Math.random() * 2, opacity: Math.random() });
 }
+
+/* helper temp id counter */
+let tempIdCounter = -1;
 
 /* ======================
    Helpers
@@ -142,9 +144,37 @@ function setTool(t) {
   if (t === 'erase') eraseBtn.classList.add('active');
   if (t === 'pick') pickBtn.classList.add('active');
 
-  // precise cursor so you can hit exact pixel
+  // precise cursor
   if (t === 'pick') canvas.style.cursor = 'copy';
   else canvas.style.cursor = 'crosshair';
+}
+
+/* Bresenham line on grid indices */
+function bresenhamCells(x0, y0, x1, y1) {
+  const cells = [];
+  let dx = Math.abs(x1 - x0);
+  let dy = Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1;
+  const sy = y0 < y1 ? 1 : -1;
+  let err = dx - dy;
+  let x = x0, y = y0;
+  while (true) {
+    cells.push({ x: x * PIXEL_SIZE, y: y * PIXEL_SIZE });
+    if (x === x1 && y === y1) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) { err -= dy; x += sx; }
+    if (e2 < dx) { err += dx; y += sy; }
+  }
+  return cells;
+}
+
+function worldToCellIndex(pos) {
+  // pos.x,pos.y are multiples of PIXEL_SIZE
+  return { ix: Math.round(pos.x / PIXEL_SIZE), iy: Math.round(pos.y / PIXEL_SIZE) };
+}
+
+function findPixelIndex(x, y) {
+  return pixels.findIndex(p => p.x === x && p.y === y);
 }
 
 /* ======================
@@ -157,7 +187,6 @@ async function loadPixels() {
       console.warn('Supabase load error', error);
       return;
     }
-    // ensure we keep objects with numeric id
     pixels = (data || []).map(r => ({ id: r.id, x: r.x, y: r.y, color: r.color }));
   } catch (err) {
     console.error(err);
@@ -165,18 +194,24 @@ async function loadPixels() {
 }
 
 function subscribeRealtime() {
-  // subscribe to inserts and deletes
   supabase
     .channel('realtime-pixels')
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'pixels' }, payload => {
       const p = payload.new;
-      if (!pixels.some(px => px.id === p.id)) pixels.push({ id: p.id, x: p.x, y: p.y, color: p.color });
+      // if we have a local temp at same coords, replace it with server row
+      const idxLocal = pixels.findIndex(px => px.x === p.x && px.y === p.y && px.local);
+      if (idxLocal !== -1) {
+        pixels[idxLocal].id = p.id;
+        pixels[idxLocal].local = false;
+        pixels[idxLocal].color = p.color;
+      } else {
+        if (!pixels.some(px => px.id === p.id)) pixels.push({ id: p.id, x: p.x, y: p.y, color: p.color });
+      }
     })
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'pixels' }, payload => {
-      // payload.old should contain id,x,y
       const old = payload.old;
       if (!old) return;
-      pixels = pixels.filter(px => px.id !== old.id);
+      pixels = pixels.filter(px => px.id !== old.id && !(px.x === old.x && px.y === old.y && px.local));
     })
     .subscribe();
 }
@@ -221,7 +256,6 @@ function drawRainbowBoard() {
 function drawGrid() {
   ctx.strokeStyle = 'rgba(255,255,255,0.08)';
   ctx.lineWidth = 1;
-  // verticals
   for (let x = 0; x <= WORLD_SIZE; x += PIXEL_SIZE) {
     let dx = (x + camX) * scale;
     if (dx >= -2 && dx <= canvas.width + 2) {
@@ -231,7 +265,6 @@ function drawGrid() {
       ctx.stroke();
     }
   }
-  // horizontals
   for (let y = 0; y <= WORLD_SIZE; y += PIXEL_SIZE) {
     let dy = (y + camY) * scale;
     if (dy >= -2 && dy <= canvas.height + 2) {
@@ -255,7 +288,6 @@ function render() {
   for (let p of pixels) {
     const drawX = (p.x + camX) * scale;
     const drawY = (p.y + camY) * scale;
-    // simple culling
     if (drawX + step > 0 && drawX < canvas.width && drawY + step > 0 && drawY < canvas.height) {
       ctx.fillStyle = p.color;
       ctx.fillRect(drawX, drawY, step + 0.4, step + 0.4);
@@ -267,7 +299,7 @@ function render() {
 }
 
 /* ======================
-   Input handling
+   Input handling + smooth drawing
    ====================== */
 function getMouseWorldPos(clientX, clientY) {
   const x = Math.floor((clientX / scale - camX) / PIXEL_SIZE) * PIXEL_SIZE;
@@ -275,36 +307,111 @@ function getMouseWorldPos(clientX, clientY) {
   return { x, y };
 }
 
+/* place a single grid pixel optimistically and send request (non-blocking) */
+function placePixelOptimistic(x, y, color) {
+  // if pixel exists and same color -> skip
+  const idx = findPixelIndex(x, y);
+  if (idx !== -1) {
+    if (pixels[idx].color === color) return; // nothing to do
+    // update local color immediately
+    pixels[idx].color = color;
+    // if server id exists, update on server
+    if (pixels[idx].id) {
+      supabase.from('pixels').update({ color }).eq('x', x).eq('y', y)
+        .then(res => { if (res.error) console.warn('update error', res.error); });
+      return;
+    } else {
+      // local temp: just keep it, realtime/insert will sync
+      return;
+    }
+  }
+
+  // push local temp
+  const temp = { id: tempIdCounter--, x, y, color, local: true };
+  pixels.push(temp);
+
+  // send insert (fire-and-forget). when realtime/insert returns we'll reconcile
+  supabase.from('pixels').insert({ x, y, color }).select().then(res => {
+    if (res.error) {
+      // don't blow up — leave local pixel, realtime may still sync if later
+      console.warn('insert error', res.error);
+      return;
+    }
+    // if data returned with id, replace local entry
+    const dataRow = res.data && res.data[0];
+    if (dataRow) {
+      const locIdx = pixels.findIndex(px => px.x === dataRow.x && px.y === dataRow.y && px.local);
+      if (locIdx !== -1) {
+        pixels[locIdx].id = dataRow.id;
+        pixels[locIdx].local = false;
+        pixels[locIdx].color = dataRow.color;
+      } else {
+        // server returned insert but local didn't have it: push if not present
+        if (!pixels.some(px => px.id === dataRow.id)) {
+          pixels.push({ id: dataRow.id, x: dataRow.x, y: dataRow.y, color: dataRow.color });
+        }
+      }
+    }
+  }).catch(err => {
+    console.error('insert catch', err);
+  });
+}
+
+/* remove pixel optimism + request */
+function erasePixelOptimistic(x, y) {
+  // remove local copies
+  pixels = pixels.filter(p => !(p.x === x && p.y === y));
+  // send delete to DB
+  supabase.from('pixels').delete().eq('x', x).eq('y', y)
+    .then(res => { if (res.error) console.warn('delete error', res.error); })
+    .catch(err => console.error('delete catch', err));
+}
+
 async function handlePixel(clientX, clientY) {
   const pos = getMouseWorldPos(clientX, clientY);
-  // dedupe same cell when dragging (small cooldown)
   const now = Date.now();
-  if (pos.x === lastPlaced.x && pos.y === lastPlaced.y && (now - lastPlaced.t) < 80) return;
+  // smoothing: if there was a previous placed grid cell, draw line between them
+  let cellsToPlace = [];
+  if (lastPlaced.x !== null && lastPlaced.y !== null) {
+    const fromIdx = worldToCellIndex({ x: lastPlaced.x, y: lastPlaced.y });
+    const toIdx = worldToCellIndex(pos);
+    // if same cell, maybe skip via cooldown
+    if (fromIdx.ix === toIdx.ix && fromIdx.iy === toIdx.iy) {
+      if ((now - lastPlaced.t) < 10) return; // 10ms tiny cooldown
+      // else fall through to place single
+      cellsToPlace.push({ x: pos.x, y: pos.y });
+    } else {
+      const cells = bresenhamCells(fromIdx.ix, fromIdx.iy, toIdx.ix, toIdx.iy);
+      // cells returns world coords multiples of PIXEL_SIZE
+      cellsToPlace = cells;
+    }
+  } else {
+    // first point
+    cellsToPlace.push(pos);
+  }
+
+  // update lastPlaced to current pos/time
   lastPlaced = { x: pos.x, y: pos.y, t: now };
 
+  // apply according to tool
   if (tool === 'draw') {
     const color = colorPicker.value;
-    try {
-      // insert into DB; rely on realtime to add to local array (avoid duplicates)
-      const { error } = await supabase.from('pixels').insert({ x: pos.x, y: pos.y, color });
-      if (error) console.warn('insert error', error);
-    } catch (err) {
-      console.error(err);
+    for (let c of cellsToPlace) {
+      placePixelOptimistic(c.x, c.y, color);
     }
   } else if (tool === 'erase') {
-    // optimistically remove locally for instant feedback
-    pixels = pixels.filter(p => !(p.x === pos.x && p.y === pos.y));
-    try {
-      const { error } = await supabase.from('pixels').delete().eq('x', pos.x).eq('y', pos.y);
-      if (error) console.warn('delete error', error);
-    } catch (err) {
-      console.error(err);
+    for (let c of cellsToPlace) {
+      erasePixelOptimistic(c.x, c.y);
     }
   } else if (tool === 'pick') {
-    const found = pixels.find(p => p.x === pos.x && p.y === pos.y);
-    if (found) {
-      colorPicker.value = found.color;
-      setTool('draw');
+    // pick color from first occupied cell among line
+    for (let c of cellsToPlace) {
+      const idx = findPixelIndex(c.x, c.y);
+      if (idx !== -1) {
+        colorPicker.value = pixels[idx].color;
+        setTool('draw');
+        break;
+      }
     }
   }
 }
@@ -338,11 +445,11 @@ window.addEventListener('mousemove', e => {
   }
 });
 
-window.addEventListener('mouseup', () => { isDrawing = false; isPanning = false; });
+window.addEventListener('mouseup', () => { isDrawing = false; isPanning = false; lastPlaced = { x: null, y: null, t: 0 }; });
 
 window.addEventListener('wheel', e => {
   e.preventDefault();
-  const zoomIntensity = 0.12; // a bit snappier
+  const zoomIntensity = 0.12;
   const wheel = e.deltaY < 0 ? 1 : -1;
   const zoomFactor = Math.exp(wheel * zoomIntensity);
 
